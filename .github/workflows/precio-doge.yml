@@ -1,0 +1,40 @@
+name: Actualizar precio DOGE de respaldo
+on:
+  schedule:
+    - cron: '20 0 * * *'   # cada día 00:20 UTC (la vela diaria ya está cerrada)
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cierre diario de ayer (Coinbase, con Kraken de reserva)
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, datetime
+          def get(u):
+              return json.load(urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent':'paga-calc'}), timeout=20))
+          hoy0 = int(time.time())//86400*86400
+          res = None
+          try:
+              v = sorted([c for c in get('https://api.exchange.coinbase.com/products/DOGE-USD/candles?granularity=86400') if c[0] < hoy0], reverse=True)[0]
+              res = (float(v[4]), v[0], 'Coinbase')
+          except Exception as e:
+              print('Coinbase falló:', e)
+              j = get('https://api.kraken.com/0/public/OHLC?pair=DOGEUSD&interval=1440&since=%d' % (hoy0-4*86400))
+              k = [x for x in j['result'] if x != 'last'][0]
+              v = sorted([c for c in j['result'][k] if c[0] < hoy0], reverse=True)[0]
+              res = (float(v[4]), v[0], 'Kraken')
+          assert 0.001 < res[0] < 100, res
+          d = datetime.datetime.fromtimestamp(res[1], datetime.timezone.utc).strftime('%Y-%m-%d')
+          json.dump({'price': res[0], 'date': d, 'source': res[2], 'note': 'Cierre diario DOGE/USD (UTC) del día indicado. Lo renueva .github/workflows/precio-doge.yml'}, open('precio-doge.json','w'), ensure_ascii=False)
+          print(res, d)
+          PY
+      - name: Guardar si cambió
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add precio-doge.json
+          git diff --cached --quiet || (git commit -m "Precio DOGE de respaldo $(date -u +%F)" && git push)

@@ -52,9 +52,9 @@
   </div>
   <div class="precio" id="precio">Cargando el precio del DOGE…</div>
   <button id="act" class="det">Actualizar precio</button>
-  <div class="tt det">Tabla rápida al precio actual</div>
+  <div class="tt det">Tabla rápida al precio indicado arriba</div>
   <table class="det"><thead><tr><th>DOGE</th><th>Valor USD</th><th>Recibe</th></tr></thead><tbody id="tabla"></tbody></table>
-  <p class="nota" style="text-align:center;font-size:11px;color:#7F8AA3;margin:14px 0 0">Referencia orientativa. La cantidad final la fija el contrato con el precio del oráculo al pagar.</p>
+  <p class="nota" style="text-align:center;font-size:11px;color:#7F8AA3;margin:14px 0 0">Referencia orientativa; el precio puede ser el del día anterior si el precio en vivo no está disponible (se indica arriba). La cantidad final la fija el contrato con el precio del oráculo al pagar.</p>
 </div>
 <script>
 // Regla del contrato de prueba: PAGA = DOGE × precio ÷ 0,10 ÷ 2,5 (colateral 250 %)
@@ -77,7 +77,7 @@ function calcular(){
     const u = parseFloat(($('usd').value||'').replace(',','.')) || 0;
     const p = Math.floor(u/PRECIO_PAGA + 1e-9);
     $('paga').textContent = p.toLocaleString('es-ES') + ' PAGA';
-    $('ref').innerHTML = precio ? 'Respaldo de esta emisión: comprar <b>' + ((p*PRECIO_PAGA)/precio).toLocaleString('es-ES',{maximumFractionDigits:2}) + ' DOGE</b> al precio de hoy' : '';
+    $('ref').innerHTML = precio ? 'Respaldo de esta emisión: comprar <b>' + ((p*PRECIO_PAGA)/precio).toLocaleString('es-ES',{maximumFractionDigits:2}) + ' DOGE</b> al precio indicado arriba' : '';
     return;
   }
   const d = parseFloat(($('doge').value||'').replace(',','.')) || 0;
@@ -87,22 +87,86 @@ function calcular(){
   $('paga').textContent = paga.toLocaleString('es-ES') + ' PAGA';
   $('valor').textContent = 'Tus DOGE valen $' + usd(valor) + ' · recibes $' + usd(paga*PRECIO_PAGA) + ' en PAGA';
 }
+// ===== Precio del DOGE: varias fuentes en vivo + guardado local + cierre del día anterior + respaldo fechado =====
+// Nunca se muestra un precio antiguo como si fuera actual: la etiqueta siempre dice de dónde viene y de cuándo es.
+const PRECIO_KEY = 'paga_doge_precio_v2';
+const RESPALDO_ESTATICO = {price:0.04732, date:'2026-12-11'}; // último recurso (sin red): cierre diario DOGE/USD de esa fecha UTC
+const FUENTES_VIVO = [
+  {n:'Coinbase',  u:'https://api.coinbase.com/v2/prices/DOGE-USD/spot', p:j=>parseFloat(j.data.amount)},
+  {n:'Kraken',    u:'https://api.kraken.com/0/public/Ticker?pair=DOGEUSD', p:j=>parseFloat(Object.values(j.result)[0].c[0])},
+  {n:'Bitget',    u:'https://api.bitget.com/api/v2/spot/market/tickers?symbol=DOGEUSDT', p:j=>parseFloat(j.data[0].lastPr)},
+  {n:'CoinGecko', u:'https://api.coingecko.com/api/v3/simple/price?ids=dogecoin&vs_currencies=usd', p:j=>j.dogecoin.usd}
+];
+const diaUTC = ms => new Date(ms).toISOString().slice(0,10);
+const valido = x => typeof x==='number' && isFinite(x) && x>0.001 && x<100; // DOGE/USD razonable
+async function getJSON(url, ms){
+  const ac = new AbortController(); const t = setTimeout(()=>ac.abort(), ms||6000);
+  try{ const r = await fetch(url,{cache:'no-store',signal:ac.signal}); if(!r.ok) throw new Error('HTTP '+r.status); return await r.json(); }
+  finally{ clearTimeout(t); }
+}
+// Precio en vivo: se piden todas las fuentes a la vez y gana la primera con un número válido.
+function precioEnVivo(){
+  return Promise.any(FUENTES_VIVO.map(async f=>{
+    const x = f.p(await getJSON(f.u)); if(!valido(x)) throw new Error(f.n+': precio no válido');
+    return {price:x, source:f.n, ts:Date.now()};
+  }));
+}
+// Cierre del día anterior (vela diaria completa, UTC) desde Coinbase o Kraken.
+function cierreDiaAnterior(){
+  const hoy0 = Math.floor(Date.now()/86400000)*86400; // 00:00 UTC de hoy, en segundos
+  const coinbase = async ()=>{
+    const j = await getJSON('https://api.exchange.coinbase.com/products/DOGE-USD/candles?granularity=86400');
+    const v = j.filter(c=>c[0]<hoy0).sort((a,b)=>b[0]-a[0])[0]; // [tiempo, mín, máx, apertura, cierre, volumen]
+    if(!v||!valido(v[4])) throw new Error('Coinbase: sin vela'); return {price:v[4], date:diaUTC(v[0]*1000), source:'Coinbase'};
+  };
+  const kraken = async ()=>{
+    const j = await getJSON('https://api.kraken.com/0/public/OHLC?pair=DOGEUSD&interval=1440&since='+(hoy0-4*86400));
+    const k = Object.keys(j.result).find(x=>x!=='last');
+    const v = j.result[k].filter(c=>c[0]<hoy0).sort((a,b)=>b[0]-a[0])[0]; // [tiempo, apertura, máx, mín, cierre, vwap, vol, n]
+    const x = v && parseFloat(v[4]); if(!valido(x)) throw new Error('Kraken: sin vela'); return {price:x, date:diaUTC(v[0]*1000), source:'Kraken'};
+  };
+  return Promise.any([coinbase(), kraken()]);
+}
+// Respaldo del propio sitio (precio-doge.json, lo renueva cada día una GitHub Action).
+async function respaldoDelSitio(){
+  const j = await getJSON('precio-doge.json?'+Math.floor(Date.now()/3600000), 5000);
+  if(!valido(j.price)||!/^\d{4}-\d{2}-\d{2}$/.test(j.date)) throw new Error('precio-doge.json no válido');
+  return {price:j.price, date:j.date, source:'respaldo del sitio'};
+}
+function leerGuardado(){ try{ const g = JSON.parse(localStorage.getItem(PRECIO_KEY)); return g && valido(g.price) && g.ts ? g : null; }catch(e){ return null; } }
+function guardar(o){ try{ localStorage.setItem(PRECIO_KEY, JSON.stringify(o)); }catch(e){} }
+const fmtP = p => '$' + p.toLocaleString('es-ES',{maximumFractionDigits:6});
+const fmtF = d => new Date(d+'T12:00:00Z').toLocaleDateString('es-ES',{day:'2-digit',month:'2-digit',year:'numeric'});
+function mostrar(estado, texto){
+  const el = $('precio'); el.textContent = texto; el.dataset.estado = estado;
+  el.style.color = estado==='vivo' ? '#AEB6C6' : '#F5C46B'; // ámbar = no es el precio en vivo
+}
+let cargando = false;
 async function cargarPrecio(){
-  $('precio').textContent = 'Cargando el precio del DOGE…';
+  if(cargando) return; cargando = true;
+  if(!precio) mostrar('carga','Cargando el precio del DOGE…');
   try{
-    const r = await fetch('https://api.coingecko.com/api/v3/simple/price?ids=dogecoin&vs_currencies=usd&include_last_updated_at=true',{cache:'no-store'});
-    const j = await r.json();
-    precio = j.dogecoin.usd;
-    const t = new Date(j.dogecoin.last_updated_at*1000);
-    $('precio').textContent = 'Precio del DOGE: $' + precio.toLocaleString('es-ES',{maximumFractionDigits:6}) + ' · ' + t.toLocaleString('es-ES');
-  }catch(e){
-    try{
-      const r = await fetch('https://api.binance.com/api/v3/ticker/price?symbol=DOGEUSDT',{cache:'no-store'});
-      const j = await r.json(); precio = parseFloat(j.price);
-      $('precio').textContent = 'Precio del DOGE: $' + precio.toLocaleString('es-ES',{maximumFractionDigits:6}) + ' · ' + new Date().toLocaleString('es-ES');
-    }catch(e2){ precio = 0; $('precio').textContent = 'No se pudo cargar el precio. Prueba de nuevo.'; }
-  }
-  calcular();
+    try{ // 1) en vivo
+      const v = await precioEnVivo(); precio = v.price; guardar(v);
+      mostrar('vivo','Precio del DOGE en vivo: '+fmtP(precio)+' · fuente '+v.source+' · '+new Date(v.ts).toLocaleString('es-ES'));
+      return;
+    }catch(e){}
+    // 2) en vivo falló: guardado local si tiene menos de 24 h
+    const g = leerGuardado();
+    if(g && Date.now()-g.ts < 86400000){
+      precio = g.price;
+      mostrar('guardado','No se pudo actualizar. Precio DOGE guardado (obtenido el '+new Date(g.ts).toLocaleString('es-ES')+', fuente '+g.source+'): '+fmtP(precio)); return;
+    }
+    // 3) cierre del día anterior, o 4) respaldo del sitio, o 5) guardado antiguo, o 6) respaldo fijo
+    for(const fn of [cierreDiaAnterior, respaldoDelSitio]){
+      try{ const d = await fn(); precio = d.price;
+        mostrar('respaldo','Precio DOGE de respaldo ('+(fn===cierreDiaAnterior?'cierre del día anterior':'último dato del sitio')+', '+fmtF(d.date)+', fuente '+d.source+'): '+fmtP(precio)+'. El precio en vivo no está disponible ahora.'); return;
+      }catch(e){}
+    }
+    if(g){ precio = g.price; mostrar('respaldo','Precio DOGE de respaldo, antiguo (guardado el '+new Date(g.ts).toLocaleString('es-ES')+'): '+fmtP(precio)+'. El precio en vivo no está disponible ahora.'); return; }
+    precio = RESPALDO_ESTATICO.price;
+    mostrar('respaldo','Precio DOGE de respaldo (fijo, '+fmtF(RESPALDO_ESTATICO.date)+'): '+fmtP(precio)+'. Sin conexión con los precios en vivo.');
+  } finally { cargando = false; calcular(); }
 }
 $('doge').addEventListener('input', calcular);
 $('usd').addEventListener('input', calcular);
